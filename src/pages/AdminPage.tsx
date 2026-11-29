@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { PageId } from '../types';
+import { AISTUDIO_REBUILD_PROMPT } from '../data/aistudioBlueprint';
 import {
   Lock,
   Download,
@@ -17,6 +18,9 @@ import {
   Archive,
   Eye,
   EyeOff,
+  Copy,
+  Check,
+  FolderArchive,
 } from 'lucide-react';
 
 interface AdminPageProps {
@@ -90,23 +94,57 @@ function getSafeExternalUrl(rawUrl: string): string | null {
 }
 
 export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
-  const [accessCode, setAccessCode] = useState('');
+  const [accessEmail, setAccessEmail] = useState('');
   const [showCredential, setShowCredential] = useState(false);
+  const [sessionToken, setSessionToken] = useState('');
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const [activeTab, setActiveTab] = useState<'applications' | 'inquiries' | 'insights'>('applications');
+  const [activeTab, setActiveTab] = useState<'applications' | 'inquiries' | 'insights' | 'export'>('applications');
   const [searchQuery, setSearchQuery] = useState('');
   const [applications, setApplications] = useState<ApplicationEntry[]>([]);
   const [inquiries, setInquiries] = useState<InquiryEntry[]>([]);
   const [insights, setInsights] = useState<AdminInsightEntry[]>([]);
   const [updatingInsightId, setUpdatingInsightId] = useState<string | null>(null);
+  const [isDownloadingZip, setIsDownloadingZip] = useState(false);
+  const [zipStatus, setZipStatus] = useState('');
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [previewAttachment, setPreviewAttachment] = useState<{
     title: string;
     fileName: string;
     mimeType: string;
     blobUrl: string;
   } | null>(null);
+
+  const lockDeskSession = async (reason?: string) => {
+    const tokenToRevoke = sessionToken;
+    setIsAuthenticated(false);
+    setSessionToken('');
+    setAccessEmail('');
+    setShowCredential(false);
+    setZipStatus('');
+    setCopiedPrompt(false);
+    setApplications([]);
+    setInquiries([]);
+    setInsights([]);
+    if (previewAttachment?.blobUrl) {
+      URL.revokeObjectURL(previewAttachment.blobUrl);
+      setPreviewAttachment(null);
+    }
+    if (reason) {
+      setErrorMsg(reason);
+    }
+    if (tokenToRevoke) {
+      try {
+        await fetch('/api/admin/logout', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tokenToRevoke}` },
+        });
+      } catch {
+        // Ignore network errors during logout cleanup
+      }
+    }
+  };
 
   const openOrDownloadAttachment = async (
     attachment: StoredAttachmentMeta,
@@ -115,10 +153,14 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
   ) => {
     try {
       const response = await fetch(`/api/admin/files/${encodeURIComponent(attachment.storedFile)}`, {
-        headers: { 'x-admin-code': accessCode.trim() },
+        headers: { Authorization: `Bearer ${sessionToken}` },
       });
+      if (response.status === 401) {
+        await lockDeskSession('Your executive session expired. Please verify again.');
+        return;
+      }
       if (!response.ok) {
-        setErrorMsg('Unable to retrieve attachment file.');
+        setErrorMsg('Unable to retrieve decrypted attachment file.');
         return;
       }
       const blob = await response.blob();
@@ -145,13 +187,15 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     }
   };
 
-  const fetchSubmissions = async (code: string) => {
+  const fetchSubmissions = async (tokenOverride?: string) => {
+    const activeToken = tokenOverride || sessionToken;
+    if (!activeToken) return;
     setIsLoading(true);
     setErrorMsg('');
     try {
       const response = await fetch('/api/admin/submissions', {
         headers: {
-          'x-admin-code': code.trim(),
+          Authorization: `Bearer ${activeToken}`,
         },
       });
       const data = (await response.json()) as {
@@ -160,9 +204,12 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
         insights?: AdminInsightEntry[];
         error?: string;
       };
+      if (response.status === 401) {
+        await lockDeskSession(data.error || 'Executive session expired. Please verify again.');
+        return;
+      }
       if (!response.ok) {
         setErrorMsg(data.error || 'Access could not be verified.');
-        setIsAuthenticated(false);
         return;
       }
       setApplications(Array.isArray(data.applications) ? data.applications : []);
@@ -170,7 +217,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
       setInsights(Array.isArray(data.insights) ? data.insights : []);
       setIsAuthenticated(true);
     } catch {
-      setErrorMsg('Unable to connect to the submission server.');
+      setErrorMsg('Unable to connect to the submission desk.');
     } finally {
       setIsLoading(false);
     }
@@ -187,7 +234,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          'x-admin-code': accessCode.trim(),
+          Authorization: `Bearer ${sessionToken}`,
         },
         body: JSON.stringify({ status }),
       });
@@ -196,6 +243,10 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
         insight?: AdminInsightEntry;
         error?: string;
       };
+      if (response.status === 401) {
+        await lockDeskSession(result.error || 'Executive session expired.');
+        return;
+      }
       if (!response.ok || !result.insight) {
         setErrorMsg(result.error || 'Unable to update insight verification status.');
         return;
@@ -210,13 +261,101 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
     }
   };
 
-  const handleAuthSubmit = (e: React.FormEvent) => {
+  const downloadProjectZip = async () => {
+    setIsDownloadingZip(true);
+    setZipStatus('');
+    setErrorMsg('');
+    try {
+      const response = await fetch('/api/admin/export-project.zip', {
+        headers: {
+          Authorization: `Bearer ${sessionToken}`,
+        },
+      });
+      if (response.status === 401) {
+        await lockDeskSession('Executive session expired. Please verify again.');
+        return;
+      }
+      if (!response.ok) {
+        const errPayload = (await response.json().catch(() => ({}))) as { error?: string };
+        setErrorMsg(errPayload.error || 'Unable to generate project archive.');
+        return;
+      }
+      const fileCount = response.headers.get('X-Archive-File-Count');
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'averon-workforce-aistudio-build.zip';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      const mb = (blob.size / (1024 * 1024)).toFixed(2);
+      setZipStatus(
+        fileCount
+          ? `Downloaded averon-workforce-aistudio-build.zip (${fileCount} files · ${mb} MB)`
+          : `Downloaded averon-workforce-aistudio-build.zip (${mb} MB)`
+      );
+    } catch {
+      setErrorMsg('Network error while downloading project archive.');
+    } finally {
+      setIsDownloadingZip(false);
+    }
+  };
+
+  const copyRebuildPrompt = async () => {
+    try {
+      await navigator.clipboard.writeText(AISTUDIO_REBUILD_PROMPT);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 2500);
+    } catch {
+      setErrorMsg('Clipboard access was denied. You can select and copy the text manually below.');
+    }
+  };
+
+  const downloadBlueprintText = () => {
+    const blob = new Blob([AISTUDIO_REBUILD_PROMPT], { type: 'text/plain;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'averon-workforce-aistudio-prompt.txt';
+    link.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!accessCode.trim()) {
-      setErrorMsg('Please enter your administration verification credential.');
+    if (!accessEmail.trim()) {
+      setErrorMsg('Please enter your executive administration access email.');
       return;
     }
-    void fetchSubmissions(accessCode);
+    setIsLoading(true);
+    setErrorMsg('');
+    try {
+      const loginRes = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: accessEmail.trim(),
+        }),
+      });
+      const loginJson = (await loginRes.json()) as {
+        ok?: boolean;
+        token?: string;
+        expiresAt?: number;
+        error?: string;
+      };
+      if (!loginRes.ok || !loginJson.token) {
+        setErrorMsg(loginJson.error || 'Executive access could not be verified.');
+        setIsLoading(false);
+        return;
+      }
+      setSessionToken(loginJson.token);
+      setAccessEmail('');
+      setShowCredential(false);
+      await fetchSubmissions(loginJson.token);
+    } catch {
+      setErrorMsg('Unable to reach the authentication server.');
+      setIsLoading(false);
+    }
   };
 
   const q = searchQuery.trim().toLowerCase();
@@ -383,18 +522,19 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
               </div>
             )}
 
-            <form onSubmit={handleAuthSubmit} className="space-y-4">
+            <form onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-4">
               <div>
                 <label htmlFor="admin-access-input" className="block text-xs font-semibold text-slate-700 mb-2">
-                  Administrator Access Email or Passcode
+                  Executive Access Email *
                 </label>
                 <div className="relative">
                   <input
                     id="admin-access-input"
                     type={showCredential ? 'text' : 'password'}
                     autoComplete="off"
-                    value={accessCode}
-                    onChange={(e) => setAccessCode(e.target.value)}
+                    required
+                    value={accessEmail}
+                    onChange={(e) => setAccessEmail(e.target.value)}
                     placeholder="Enter authorized executive access email"
                     className="w-full pl-4 pr-11 py-3 text-sm rounded-xl border border-slate-300 bg-[#F6F8FC] focus:outline-none focus:ring-2 focus:ring-[#0284C7] focus:border-[#0284C7]"
                   />
@@ -408,6 +548,7 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
                   </button>
                 </div>
               </div>
+
               <button
                 type="submit"
                 disabled={isLoading}
@@ -454,43 +595,51 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
                   <ShieldCheck className="w-3.5 h-3.5" />
                   <span className="tabular-nums">Insights ({insights.length})</span>
                 </button>
+                <button
+                  onClick={() => setActiveTab('export')}
+                  className={`px-4 py-2 text-xs font-semibold rounded-lg inline-flex items-center gap-2 transition-colors whitespace-nowrap ${
+                    activeTab === 'export'
+                      ? 'bg-[#071426] text-white'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  <FolderArchive className="w-3.5 h-3.5" />
+                  <span>Export Build</span>
+                </button>
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
-                <div className="relative flex-1 sm:flex-none sm:w-64">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Filter by name, email, ref..."
-                    className="w-full pl-8 pr-3 py-2 text-xs rounded-lg border border-slate-300 bg-[#F6F8FC] focus:outline-none focus:ring-2 focus:ring-[#0284C7]"
-                  />
-                </div>
-                <button
-                  onClick={() => void fetchSubmissions(accessCode)}
-                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Refresh</span>
-                </button>
-                <button
-                  onClick={downloadCsv}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-[#0284C7] hover:bg-[#0369A1] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>Download CSV</span>
-                </button>
+                {activeTab !== 'export' && (
+                  <>
+                    <div className="relative flex-1 sm:flex-none sm:w-64">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder="Filter by name, email, ref..."
+                        className="w-full pl-8 pr-3 py-2 text-xs rounded-lg border border-slate-300 bg-[#F6F8FC] focus:outline-none focus:ring-2 focus:ring-[#0284C7]"
+                      />
+                    </div>
+                    <button
+                      onClick={() => void fetchSubmissions()}
+                      className="px-4 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>Refresh</span>
+                    </button>
+                    <button
+                      onClick={downloadCsv}
+                      className="px-4 py-2 text-xs font-semibold text-white bg-[#0284C7] hover:bg-[#0369A1] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download CSV</span>
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
-                  onClick={() => {
-                    setIsAuthenticated(false);
-                    setAccessCode('');
-                    setShowCredential(false);
-                    setApplications([]);
-                    setInquiries([]);
-                    setInsights([]);
-                  }}
+                  onClick={() => void lockDeskSession()}
                   className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
                 >
                   <Lock className="w-3.5 h-3.5" />
@@ -642,12 +791,13 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
                   ))}
                 </div>
               )
-            ) : filteredInsights.length === 0 ? (
-              <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center text-sm text-slate-500">
-                {insights.length === 0
-                  ? 'No freelancer coordination insights have been submitted yet.'
-                  : 'No insights match your current filter.'}
-              </div>
+            ) : activeTab === 'insights' ? (
+              filteredInsights.length === 0 ? (
+                <div className="bg-white border border-slate-200 rounded-2xl p-12 text-center text-sm text-slate-500">
+                  {insights.length === 0
+                    ? 'No freelancer coordination insights have been submitted yet.'
+                    : 'No insights match your current filter.'}
+                </div>
             ) : (
               <div className="space-y-4">
                 {filteredInsights.map((ins) => {
@@ -743,6 +893,94 @@ export const AdminPage: React.FC<AdminPageProps> = ({ onNavigate }) => {
                     </div>
                   );
                 })}
+              </div>
+              )
+            ) : (
+              <div className="space-y-6">
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  <div className="lg:col-span-5 bg-[#071426] text-white rounded-2xl border border-white/10 p-7 sm:p-8 space-y-5 flex flex-col justify-between">
+                    <div className="space-y-3">
+                      <div className="w-11 h-11 rounded-xl bg-white/10 text-sky-400 flex items-center justify-center">
+                        <FolderArchive className="w-5 h-5" />
+                      </div>
+                      <div className="text-xs font-semibold tracking-[0.12em] text-sky-400">
+                        Complete Source Archive
+                      </div>
+                      <h2 className="text-xl font-bold text-white">
+                        Download Entire AI Studio Build (.zip)
+                      </h2>
+                      <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                        Packages your complete TypeScript frontend, Tailwind v4 theme, Express server, metadata, all local photography, and Averon crests into one ready-to-import archive (excluding temporary submission records).
+                      </p>
+                    </div>
+
+                    <div className="space-y-3 pt-2">
+                      <button
+                        type="button"
+                        disabled={isDownloadingZip}
+                        onClick={() => void downloadProjectZip()}
+                        className="w-full px-5 py-3 text-xs font-semibold text-[#071426] bg-sky-400 hover:bg-sky-300 rounded-xl transition-colors inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                      >
+                        <Download className="w-4 h-4" />
+                        <span>
+                          {isDownloadingZip
+                            ? 'Packaging Project Archive...'
+                            : 'Download Website Archive (.zip)'}
+                        </span>
+                      </button>
+                      {zipStatus && (
+                        <div className="text-xs text-emerald-300 font-medium flex items-center gap-1.5">
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                          <span>{zipStatus}</span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="lg:col-span-7 bg-white rounded-2xl border border-slate-200 p-7 sm:p-8 space-y-4">
+                    <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
+                      <div>
+                        <div className="text-xs font-semibold tracking-[0.12em] text-[#0284C7]">
+                          One-Click Copy Blueprint
+                        </div>
+                        <h2 className="text-xl font-bold text-[#071426] mt-0.5">
+                          AI Studio Build Specification
+                        </h2>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void copyRebuildPrompt()}
+                          className="px-4 py-2 text-xs font-semibold text-white bg-[#071426] hover:bg-[#0B1B36] rounded-xl inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          {copiedPrompt ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-400" />
+                              <span>Copied Prompt</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>One-Click Copy</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={downloadBlueprintText}
+                          className="px-4 py-2 text-xs font-semibold text-[#071426] bg-[#F6F8FC] hover:bg-slate-200 border border-slate-300 rounded-xl inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download .txt</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <pre className="p-4 rounded-xl bg-[#F6F8FC] border border-slate-200 text-xs text-slate-700 font-mono whitespace-pre-wrap leading-relaxed max-h-72 overflow-y-auto">
+                      {AISTUDIO_REBUILD_PROMPT}
+                    </pre>
+                  </div>
+                </div>
               </div>
             )}
           </div>

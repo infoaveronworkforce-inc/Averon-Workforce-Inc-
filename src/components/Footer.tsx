@@ -164,14 +164,6 @@ export const Footer: React.FC<FooterProps> = ({ onNavigate }) => {
                   Recruitment Disclaimer
                 </button>
               </li>
-              <li>
-                <button
-                  onClick={() => handleLink('admin')}
-                  className="hover:text-sky-300 transition-colors text-left"
-                >
-                  Submissions Desk
-                </button>
-              </li>
             </ul>
           </div>
         </div>

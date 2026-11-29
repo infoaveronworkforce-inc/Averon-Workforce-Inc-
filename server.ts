@@ -6,6 +6,7 @@ import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 
 function getCliArg(flag: string): string | undefined {
   const args = process.argv.slice(2);
@@ -31,6 +32,64 @@ const ADMIN_DESK_ACCESS_EMAIL = (
 const DATA_DIR = path.resolve(import.meta.dirname, 'data');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const SUBMISSIONS_FILE = path.join(DATA_DIR, 'submissions.json');
+
+// Server-side AES-256-GCM encryption key for persisted submissions & uploaded documents
+const VAULT_ENCRYPTION_KEY = (() => {
+  const envKey = process.env.DATA_ENCRYPTION_KEY?.trim();
+  const seed = envKey || `${process.env.ADMIN_ACCESS_CODE?.trim() || ADMIN_DESK_ACCESS_EMAIL}:${path.resolve(import.meta.dirname)}`;
+  return crypto.scryptSync(seed, 'averon-workforce-aes256gcm-vault-v1', 32);
+})();
+
+// Runtime HMAC-SHA256 signing key for short-lived admin Bearer sessions
+const ADMIN_SESSION_SECRET =
+  process.env.ADMIN_SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+
+const ADMIN_SESSION_TTL_MS = 30 * 60 * 1000;
+const ADMIN_RATE_WINDOW_MS = 15 * 60 * 1000;
+const ADMIN_MAX_FAILURES = 5;
+const ADMIN_LOCKOUT_MS = 15 * 60 * 1000;
+
+interface AdminSessionRecord {
+  expiresAt: number;
+  issuedAt: number;
+}
+
+interface AdminRateState {
+  failures: number;
+  firstFailureAt: number;
+  lockedUntil: number;
+}
+
+const activeAdminSessions = new Map<string, AdminSessionRecord>();
+const adminRateLimitByIp = new Map<string, AdminRateState>();
+
+const VAULT_FILE_MAGIC = Buffer.from('AVENC1', 'ascii');
+
+function encryptVaultBuffer(plaintext: Buffer): Buffer {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', VAULT_ENCRYPTION_KEY, iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return Buffer.concat([VAULT_FILE_MAGIC, iv, authTag, ciphertext]);
+}
+
+function decryptVaultBuffer(payload: Buffer): Buffer {
+  if (
+    payload.length > VAULT_FILE_MAGIC.length + 28 &&
+    payload.subarray(0, VAULT_FILE_MAGIC.length).equals(VAULT_FILE_MAGIC)
+  ) {
+    const ivStart = VAULT_FILE_MAGIC.length;
+    const tagStart = ivStart + 12;
+    const dataStart = tagStart + 16;
+    const iv = payload.subarray(ivStart, tagStart);
+    const authTag = payload.subarray(tagStart, dataStart);
+    const ciphertext = payload.subarray(dataStart);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', VAULT_ENCRYPTION_KEY, iv);
+    decipher.setAuthTag(authTag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  }
+  return payload;
+}
 
 interface StoredAttachment {
   fileName: string;
@@ -113,26 +172,72 @@ interface SubmissionsStore {
   insights: InsightRecord[];
 }
 
-async function ensureStore(): Promise<SubmissionsStore> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  try {
-    const raw = await fs.readFile(SUBMISSIONS_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<SubmissionsStore>;
-    return {
-      applications: Array.isArray(parsed.applications) ? parsed.applications : [],
-      inquiries: Array.isArray(parsed.inquiries) ? parsed.inquiries : [],
-      insights: Array.isArray(parsed.insights) ? parsed.insights : [],
-    };
-  } catch {
-    const initial: SubmissionsStore = { applications: [], inquiries: [], insights: [] };
-    await fs.writeFile(SUBMISSIONS_FILE, JSON.stringify(initial, null, 2), 'utf8');
-    return initial;
-  }
+interface EncryptedStoreEnvelope {
+  format: 'avenc-json-v1';
+  iv: string;
+  tag: string;
+  ciphertext: string;
 }
 
 async function saveStore(store: SubmissionsStore): Promise<void> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(SUBMISSIONS_FILE, JSON.stringify(store, null, 2), 'utf8');
+  await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', VAULT_ENCRYPTION_KEY, iv);
+  const plaintext = Buffer.from(JSON.stringify(store), 'utf8');
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const envelope: EncryptedStoreEnvelope = {
+    format: 'avenc-json-v1',
+    iv: iv.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+    ciphertext: ciphertext.toString('base64'),
+  };
+  await fs.writeFile(SUBMISSIONS_FILE, JSON.stringify(envelope, null, 2), {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+}
+
+async function ensureStore(): Promise<SubmissionsStore> {
+  await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
+  try {
+    const raw = await fs.readFile(SUBMISSIONS_FILE, 'utf8');
+    const parsedRaw = JSON.parse(raw) as Partial<EncryptedStoreEnvelope & SubmissionsStore>;
+    if (
+      parsedRaw.format === 'avenc-json-v1' &&
+      typeof parsedRaw.iv === 'string' &&
+      typeof parsedRaw.tag === 'string' &&
+      typeof parsedRaw.ciphertext === 'string'
+    ) {
+      const decipher = crypto.createDecipheriv(
+        'aes-256-gcm',
+        VAULT_ENCRYPTION_KEY,
+        Buffer.from(parsedRaw.iv, 'base64')
+      );
+      decipher.setAuthTag(Buffer.from(parsedRaw.tag, 'base64'));
+      const decrypted = Buffer.concat([
+        decipher.update(Buffer.from(parsedRaw.ciphertext, 'base64')),
+        decipher.final(),
+      ]).toString('utf8');
+      const parsed = JSON.parse(decrypted) as Partial<SubmissionsStore>;
+      return {
+        applications: Array.isArray(parsed.applications) ? parsed.applications : [],
+        inquiries: Array.isArray(parsed.inquiries) ? parsed.inquiries : [],
+        insights: Array.isArray(parsed.insights) ? parsed.insights : [],
+      };
+    }
+
+    const legacy: SubmissionsStore = {
+      applications: Array.isArray(parsedRaw.applications) ? parsedRaw.applications : [],
+      inquiries: Array.isArray(parsedRaw.inquiries) ? parsedRaw.inquiries : [],
+      insights: Array.isArray(parsedRaw.insights) ? parsedRaw.insights : [],
+    };
+    await saveStore(legacy);
+    return legacy;
+  } catch {
+    const initial: SubmissionsStore = { applications: [], inquiries: [], insights: [] };
+    await saveStore(initial);
+    return initial;
+  }
 }
 
 function decodeBase64Payload(raw: string): Buffer {
@@ -300,14 +405,332 @@ function constantTimeMatches(candidate: string, expected: string): boolean {
   return crypto.timingSafeEqual(candidateHash, expectedHash);
 }
 
-function isAuthorizedAdmin(req: Request): boolean {
-  const configuredCode = process.env.ADMIN_ACCESS_CODE?.trim();
-  const headerCode = String(req.headers['x-admin-code'] || '').trim();
-  if (!headerCode) return false;
-  if (configuredCode) {
-    return constantTimeMatches(headerCode, configuredCode);
+function getClientIp(req: Request): string {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0]?.trim();
+  return forwarded || req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function getAdminLockRemainingSeconds(ip: string): number {
+  const entry = adminRateLimitByIp.get(ip);
+  if (!entry) return 0;
+  const now = Date.now();
+  if (entry.lockedUntil > now) {
+    return Math.ceil((entry.lockedUntil - now) / 1000);
   }
-  return constantTimeMatches(headerCode.toLowerCase(), ADMIN_DESK_ACCESS_EMAIL);
+  if (now - entry.firstFailureAt > ADMIN_RATE_WINDOW_MS) {
+    adminRateLimitByIp.delete(ip);
+  }
+  return 0;
+}
+
+function recordAdminFailure(ip: string): number {
+  const now = Date.now();
+  const existing = adminRateLimitByIp.get(ip);
+  if (!existing || now - existing.firstFailureAt > ADMIN_RATE_WINDOW_MS) {
+    adminRateLimitByIp.set(ip, { failures: 1, firstFailureAt: now, lockedUntil: 0 });
+    return 0;
+  }
+  const nextFailures = existing.failures + 1;
+  const lockedUntil = nextFailures >= ADMIN_MAX_FAILURES ? now + ADMIN_LOCKOUT_MS : 0;
+  adminRateLimitByIp.set(ip, {
+    failures: nextFailures,
+    firstFailureAt: existing.firstFailureAt,
+    lockedUntil,
+  });
+  return lockedUntil > now ? Math.ceil((lockedUntil - now) / 1000) : 0;
+}
+
+function clearAdminFailures(ip: string): void {
+  adminRateLimitByIp.delete(ip);
+}
+
+function issueAdminSessionToken(): { token: string; expiresAt: number } {
+  const now = Date.now();
+  const expiresAt = now + ADMIN_SESSION_TTL_MS;
+  const jti = crypto.randomUUID();
+  const payload = { sub: 'averon-admin-desk', jti, iat: now, exp: expiresAt };
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', ADMIN_SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  activeAdminSessions.set(jti, { issuedAt: now, expiresAt });
+  if (activeAdminSessions.size > 100) {
+    for (const [key, sess] of activeAdminSessions.entries()) {
+      if (sess.expiresAt <= now) {
+        activeAdminSessions.delete(key);
+      }
+    }
+  }
+  return { token: `${payloadB64}.${sigB64}`, expiresAt };
+}
+
+function verifyAdminBearerToken(token: string): { jti: string; expiresAt: number } | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', ADMIN_SESSION_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  if (!constantTimeMatches(sigB64, expectedSig)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      sub?: string;
+      jti?: string;
+      exp?: number;
+    };
+    if (parsed.sub !== 'averon-admin-desk' || !parsed.jti || typeof parsed.exp !== 'number') {
+      return null;
+    }
+    if (parsed.exp <= Date.now()) {
+      activeAdminSessions.delete(parsed.jti);
+      return null;
+    }
+    const active = activeAdminSessions.get(parsed.jti);
+    if (!active || active.expiresAt <= Date.now()) {
+      activeAdminSessions.delete(parsed.jti);
+      return null;
+    }
+    return { jti: parsed.jti, expiresAt: parsed.exp };
+  } catch {
+    return null;
+  }
+}
+
+function verifyAdminSessionRequest(req: Request, res: Response): { jti: string; expiresAt: number } | null {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+
+  const ip = getClientIp(req);
+  const lockSeconds = getAdminLockRemainingSeconds(ip);
+  if (lockSeconds > 0) {
+    res.setHeader('Retry-After', String(lockSeconds));
+    res.status(429).json({
+      error: `Access temporarily locked after repeated invalid attempts. Try again in ${Math.ceil(lockSeconds / 60)} minute(s).`,
+    });
+    return null;
+  }
+
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (!authHeader.startsWith('Bearer ')) {
+    recordAdminFailure(ip);
+    res.status(401).json({ error: 'Authenticated executive session is required.' });
+    return null;
+  }
+  const token = authHeader.slice(7).trim();
+  const verified = verifyAdminBearerToken(token);
+  if (!verified) {
+    recordAdminFailure(ip);
+    res.status(401).json({ error: 'Session expired or invalid. Please verify again.' });
+    return null;
+  }
+  return verified;
+}
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function computeCrc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function toDosDateTime(date: Date): { dosTime: number; dosDate: number } {
+  const year = Math.min(2099, Math.max(1980, date.getFullYear()));
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const hours = date.getHours();
+  const minutes = date.getMinutes();
+  const seconds = Math.floor(date.getSeconds() / 2);
+  const dosTime = ((hours & 0x1f) << 11) | ((minutes & 0x3f) << 5) | (seconds & 0x1f);
+  const dosDate = (((year - 1980) & 0x7f) << 9) | ((month & 0x0f) << 5) | (day & 0x1f);
+  return { dosTime, dosDate };
+}
+
+function buildZipArchive(entries: Array<{ name: string; data: Buffer; mtime?: Date }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  const precompressedExts = new Set([
+    '.png',
+    '.jpg',
+    '.jpeg',
+    '.webp',
+    '.gif',
+    '.ico',
+    '.woff',
+    '.woff2',
+    '.pdf',
+    '.zip',
+  ]);
+
+  for (const entry of entries) {
+    const cleanName = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
+    const nameBuf = Buffer.from(cleanName, 'utf8');
+    const uncompressed = entry.data;
+    const crc = computeCrc32(uncompressed);
+    const ext = path.extname(cleanName).toLowerCase();
+    const shouldCompress = uncompressed.length > 0 && !precompressedExts.has(ext);
+    const compressed = shouldCompress ? zlib.deflateRawSync(uncompressed, { level: 6 }) : uncompressed;
+    const method = shouldCompress ? 8 : 0;
+    const { dosTime, dosDate } = toDosDateTime(entry.mtime || new Date());
+
+    const localHeader = Buffer.alloc(30 + nameBuf.length);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(dosTime, 10);
+    localHeader.writeUInt16LE(dosDate, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(compressed.length, 18);
+    localHeader.writeUInt32LE(uncompressed.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+    nameBuf.copy(localHeader, 30);
+
+    const centralHeader = Buffer.alloc(46 + nameBuf.length);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt16LE(dosTime, 12);
+    centralHeader.writeUInt16LE(dosDate, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(compressed.length, 20);
+    centralHeader.writeUInt32LE(uncompressed.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+    nameBuf.copy(centralHeader, 46);
+
+    localParts.push(localHeader, compressed);
+    centralParts.push(centralHeader);
+    offset += localHeader.length + compressed.length;
+  }
+
+  const centralDirectory = Buffer.concat(centralParts);
+  const endRecord = Buffer.alloc(22);
+  endRecord.writeUInt32LE(0x06054b50, 0);
+  endRecord.writeUInt16LE(0, 4);
+  endRecord.writeUInt16LE(0, 6);
+  endRecord.writeUInt16LE(entries.length, 8);
+  endRecord.writeUInt16LE(entries.length, 10);
+  endRecord.writeUInt32LE(centralDirectory.length, 12);
+  endRecord.writeUInt32LE(offset, 16);
+  endRecord.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralDirectory, endRecord]);
+}
+
+async function collectProjectExportEntries(): Promise<
+  Array<{ name: string; data: Buffer; mtime?: Date }>
+> {
+  const projectRoot = path.resolve(import.meta.dirname);
+  const rootFiles = [
+    'package.json',
+    'tsconfig.json',
+    'vite.config.ts',
+    'metadata.json',
+    'index.html',
+    'server.ts',
+    '.env.example',
+    '.gitignore',
+  ];
+  const entries: Array<{ name: string; data: Buffer; mtime?: Date }> = [];
+
+  for (const relName of rootFiles) {
+    const absPath = path.resolve(projectRoot, relName);
+    if (!absPath.startsWith(projectRoot + path.sep)) continue;
+    try {
+      const stat = await fs.stat(absPath);
+      if (!stat.isFile()) continue;
+      const data = await fs.readFile(absPath);
+      entries.push({ name: relName, data, mtime: stat.mtime });
+    } catch {
+      // Optional root file missing; skip cleanly
+    }
+  }
+
+  const walkDir = async (relDir: string) => {
+    const absDir = path.resolve(projectRoot, relDir);
+    if (!absDir.startsWith(projectRoot + path.sep)) return;
+    let dirItems: import('node:fs').Dirent[] = [];
+    try {
+      dirItems = await fs.readdir(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    dirItems.sort((a, b) => a.name.localeCompare(b.name));
+    for (const item of dirItems) {
+      if (item.name === '.DS_Store' || item.name === 'Thumbs.db' || item.name.startsWith('.env')) {
+        continue;
+      }
+      const childRel = path.posix.join(relDir.replace(/\\/g, '/'), item.name);
+      const childAbs = path.resolve(projectRoot, childRel);
+      if (!childAbs.startsWith(projectRoot + path.sep)) continue;
+      if (item.isDirectory()) {
+        await walkDir(childRel);
+      } else if (item.isFile()) {
+        const stat = await fs.stat(childAbs);
+        const data = await fs.readFile(childAbs);
+        entries.push({ name: childRel, data, mtime: stat.mtime });
+      }
+    }
+  };
+
+  await walkDir('src');
+  await walkDir('public');
+
+  const guideText = [
+    'Averon Workforce Inc. — AI Studio & Full-Stack Build Archive',
+    '==============================================================',
+    '',
+    'This archive contains the complete runnable React 19 + Vite + Express (TypeScript) project.',
+    '',
+    'How to run locally or after importing into AI Studio:',
+    '1. Install dependencies: npm install',
+    '2. Development server (port 3000): npm run dev',
+    '3. Production build & start: npm run build && npm run start',
+    '',
+    'Optional Environment Secrets (.env / AI Studio Secrets):',
+    '- RESEND_API_KEY / RESEND_FROM_EMAIL (optional transactional email relay with PDF/photo attachments)',
+    '- ADMIN_ACCESS_CODE / ADMIN_DESK_EMAIL (optional custom Submissions Desk verification override)',
+    '- APP_URL (deployment base URL)',
+    '',
+  ].join('\n');
+
+  entries.push({
+    name: 'AI_STUDIO_IMPORT_GUIDE.txt',
+    data: Buffer.from(guideText, 'utf8'),
+    mtime: new Date(),
+  });
+
+  return entries;
 }
 
 async function startServer() {
@@ -423,9 +846,11 @@ async function startServer() {
       const reference = `APP-${new Date().getFullYear()}-${crypto.randomInt(100000, 999999)}`;
       const submittedAt = new Date().toISOString();
 
-      await fs.mkdir(UPLOADS_DIR, { recursive: true });
-      const storedCvFile = `${reference}-cv.pdf`;
-      await fs.writeFile(path.join(UPLOADS_DIR, storedCvFile), cvBuffer);
+      await fs.mkdir(UPLOADS_DIR, { recursive: true, mode: 0o700 });
+      const storedCvFile = `${reference}-cv.pdf.enc`;
+      await fs.writeFile(path.join(UPLOADS_DIR, storedCvFile), encryptVaultBuffer(cvBuffer), {
+        mode: 0o600,
+      });
 
       const cvAttachment: StoredAttachment = {
         fileName: cvFileName,
@@ -436,8 +861,12 @@ async function startServer() {
 
       let passportPhotoAttachment: StoredAttachment | undefined;
       if (passportPhotoMeta) {
-        const storedPhotoFile = `${reference}-passport.${passportPhotoMeta.ext}`;
-        await fs.writeFile(path.join(UPLOADS_DIR, storedPhotoFile), passportPhotoMeta.buffer);
+        const storedPhotoFile = `${reference}-passport.${passportPhotoMeta.ext}.enc`;
+        await fs.writeFile(
+          path.join(UPLOADS_DIR, storedPhotoFile),
+          encryptVaultBuffer(passportPhotoMeta.buffer),
+          { mode: 0o600 }
+        );
         passportPhotoAttachment = {
           fileName: passportPhotoMeta.fileName,
           storedFile: storedPhotoFile,
@@ -739,22 +1168,81 @@ async function startServer() {
     }
   });
 
-  // Protected Administration Desk Submissions Retrieval
-  app.get('/api/admin/submissions', async (req: Request, res: Response) => {
-    if (!isAuthorizedAdmin(req)) {
-      res.status(401).json({ error: 'Valid administration access credential is required.' });
+  // Protected Administration Login (Rate-Limited + Constant-Time + Signed Session Token)
+  app.post('/api/admin/login', async (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const ip = getClientIp(req);
+    const lockSeconds = getAdminLockRemainingSeconds(ip);
+    if (lockSeconds > 0) {
+      res.setHeader('Retry-After', String(lockSeconds));
+      res.status(429).json({
+        error: `Too many failed verification attempts. Desk locked for ${Math.ceil(lockSeconds / 60)} minute(s).`,
+      });
       return;
     }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const rawCredential = String(body.email || '').trim();
+    const normalizedEmail = rawCredential.toLowerCase();
+    const configuredPasscode = process.env.ADMIN_ACCESS_CODE?.trim();
+
+    const emailValid = constantTimeMatches(normalizedEmail, ADMIN_DESK_ACCESS_EMAIL);
+    const overrideValid = configuredPasscode
+      ? constantTimeMatches(rawCredential, configuredPasscode)
+      : false;
+
+    if (!emailValid && !overrideValid) {
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      const newLockSeconds = recordAdminFailure(ip);
+      if (newLockSeconds > 0) {
+        res.setHeader('Retry-After', String(newLockSeconds));
+        res.status(429).json({
+          error: `Maximum verification attempts reached. Desk locked for ${Math.ceil(newLockSeconds / 60)} minute(s).`,
+        });
+        return;
+      }
+      res.status(401).json({
+        error: 'Valid executive access credential is required.',
+      });
+      return;
+    }
+
+    clearAdminFailures(ip);
+    const session = issueAdminSessionToken();
+    res.json({
+      ok: true,
+      token: session.token,
+      expiresAt: session.expiresAt,
+    });
+  });
+
+  // Protected Administration Logout (Immediate Token Revocation)
+  app.post('/api/admin/logout', (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store, private');
+    const authHeader = String(req.headers.authorization || '').trim();
+    if (authHeader.startsWith('Bearer ')) {
+      const verified = verifyAdminBearerToken(authHeader.slice(7).trim());
+      if (verified) {
+        activeAdminSessions.delete(verified.jti);
+      }
+    }
+    res.json({ ok: true });
+  });
+
+  // Protected Administration Desk Submissions Retrieval
+  app.get('/api/admin/submissions', async (req: Request, res: Response) => {
+    if (!verifyAdminSessionRequest(req, res)) return;
     const store = await ensureStore();
     res.json(store);
   });
 
   // Protected Administration Insight Verification & Publishing Toggle
   app.patch('/api/admin/insights/:id', async (req: Request, res: Response) => {
-    if (!isAuthorizedAdmin(req)) {
-      res.status(401).json({ error: 'Valid administration access credential is required.' });
-      return;
-    }
+    if (!verifyAdminSessionRequest(req, res)) return;
     const id = String(req.params.id || '').trim();
     const nextStatusRaw = String((req.body as { status?: unknown })?.status || '').trim();
     if (!['pending', 'verified', 'archived'].includes(nextStatusRaw)) {
@@ -778,12 +1266,9 @@ async function startServer() {
     res.json({ ok: true, insight: target });
   });
 
-  // Protected Administration File Download / Preview
+  // Protected Administration File Download / Preview (Decrypted On-Demand in Memory)
   app.get('/api/admin/files/:storedFile', async (req: Request, res: Response) => {
-    if (!isAuthorizedAdmin(req)) {
-      res.status(401).json({ error: 'Valid administration access credential is required.' });
-      return;
-    }
+    if (!verifyAdminSessionRequest(req, res)) return;
     const storedFile = path.basename(String(req.params.storedFile || '').trim());
     if (!storedFile || !/^[A-Za-z0-9._-]+$/.test(storedFile)) {
       res.status(400).json({ error: 'Invalid attachment identifier.' });
@@ -795,10 +1280,40 @@ async function startServer() {
       return;
     }
     try {
-      await fs.access(resolvedPath);
-      res.sendFile(resolvedPath);
+      const diskBytes = await fs.readFile(resolvedPath);
+      const decrypted = decryptVaultBuffer(diskBytes);
+      const plainName = storedFile.replace(/\.enc$/, '').toLowerCase();
+      let contentType = 'application/octet-stream';
+      if (plainName.endsWith('.pdf')) contentType = 'application/pdf';
+      else if (plainName.endsWith('.jpg') || plainName.endsWith('.jpeg')) contentType = 'image/jpeg';
+      else if (plainName.endsWith('.png')) contentType = 'image/png';
+      else if (plainName.endsWith('.webp')) contentType = 'image/webp';
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Disposition', `inline; filename="${storedFile.replace(/\.enc$/, '')}"`);
+      res.setHeader('Content-Length', String(decrypted.length));
+      res.send(decrypted);
     } catch {
       res.status(404).json({ error: 'Attachment file not found.' });
+    }
+  });
+
+  // Protected Administration Project Source Archive Download (.zip)
+  app.get('/api/admin/export-project.zip', async (req: Request, res: Response) => {
+    if (!verifyAdminSessionRequest(req, res)) return;
+    try {
+      const entries = await collectProjectExportEntries();
+      const zipBuffer = buildZipArchive(entries);
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader(
+        'Content-Disposition',
+        'attachment; filename="averon-workforce-aistudio-build.zip"'
+      );
+      res.setHeader('Content-Length', String(zipBuffer.length));
+      res.setHeader('X-Archive-File-Count', String(entries.length));
+      res.send(zipBuffer);
+    } catch (error) {
+      console.error('Failed to build project export archive:', error);
+      res.status(500).json({ error: 'Unable to package project archive right now.' });
     }
   });
 
